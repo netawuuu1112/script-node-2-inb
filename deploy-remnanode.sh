@@ -7,7 +7,7 @@
 # Один домен на ноду. Xray на 443 напрямую. nginx — fallback + ACME.
 #
 # Запуск:
-#   wget -O deploy.sh https://raw.githubusercontent.com/anfixit/routerus/main/deploy-remnanode.sh
+#   wget -O deploy.sh https://raw.githubusercontent.com/netawuuu1112/script-node-2-inb/main/deploy-remnanode.sh
 #   bash deploy.sh
 #
 # Для УЖЕ развёрнутых нод правки этой версии накатывает update-node.sh,
@@ -124,13 +124,16 @@
 set -Eeuo pipefail
 
 # --- Константы (единый источник истины) --------------------------------------
-readonly SCRIPT_VERSION="3.13"
+readonly SCRIPT_VERSION="3.13.1-kosmo"
 readonly LOG_FILE="/var/log/deploy-remnanode.log"
 readonly NODE_API_PORT=2222
 readonly NGINX_FALLBACK_PORT=8443
 readonly WEBROOT="/var/www/html"
 readonly OPT_DIR="/opt/remnanode"
-readonly REPO_RAW="https://raw.githubusercontent.com/anfixit/routerus/main"
+readonly REPO_RAW="https://raw.githubusercontent.com/netawuuu1112/script-node-2-inb/main"
+readonly SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+readonly APT_LOCK_TIMEOUT="${APT_LOCK_TIMEOUT:-1800}"
+APT_TIMERS_PAUSED=()
 readonly STATE_MARKER="${OPT_DIR}/.deployed"   # флаг «уже разворачивали»
 readonly NODE_INFO="${OPT_DIR}/node-info.txt"  # шпаргалка по ноде для оператора
 
@@ -224,7 +227,22 @@ _flush_log() {
     exec 1>&- 2>&- || true
     wait 2>/dev/null || true
 }
-trap _flush_log EXIT
+restore_apt_timers() {
+    local timer
+    for timer in "${APT_TIMERS_PAUSED[@]}"; do
+        systemctl start "$timer" || warn "Не удалось восстановить $timer; проверь systemctl status"
+    done
+    APT_TIMERS_PAUSED=()
+}
+
+cleanup_deploy() {
+    restore_apt_timers
+    _flush_log
+}
+
+trap cleanup_deploy EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 trap 'echo -e "${RED}  ✖ Ошибка на строке $LINENO (код $?)${NC}" >/dev/tty' ERR
 
 # --- Утилиты -----------------------------------------------------------------
@@ -524,8 +542,8 @@ phase1_input() {
     info "             (Happ, v2rayNG, podkop/Nikki на mihomo). Рекомендуется."
     info "  2) xhttp — маскировка под HTTP (mode=${XHTTP_MODE}). Устойчив к"
     info "             поведенческому DPI на мобильных сетях РФ."
-    info "  3) both  — оба inbound на одной ноде: tcp:443 (для podkop) +"
-    info "             xhttp:<port>. Подписка отдаёт обе ссылки."
+    info "  3) both  — оба inbound на одной ноде: xhttp:443 + tcp:<port>."
+    info "             Подписка отдаёт обе ссылки."
     ask "Выбери транспорт (1/2/3) [1]"
     read -r _t </dev/tty
     _t="${_t:-1}"
@@ -539,14 +557,14 @@ phase1_input() {
 
     if [[ "$TRANSPORT" == "both" ]]; then
         echo ""
-        info "tcp занимает 443, для xhttp нужен отдельный порт."
+        info "XHTTP занимает 443, для TCP/Vision нужен отдельный порт."
         info "Менее подозрительно выглядят 2053, 2083, 2096, 8444."
-        ask "Порт для xhttp-inbound [8444]"
+        ask "Порт для TCP/Vision inbound [8444]"
         read -r _p </dev/tty
         [[ -n "$_p" ]] && XHTTP_PORT="$_p"
         if ! [[ "$XHTTP_PORT" =~ ^[0-9]+$ ]] \
             || (( XHTTP_PORT < 1 || XHTTP_PORT > 65535 )); then
-            die "Некорректный порт xhttp (диапазон 1-65535)"
+            die "Некорректный порт TCP/Vision (диапазон 1-65535)"
         fi
         if port_reserved "$XHTTP_PORT"; then
             die "Порт $XHTTP_PORT занят нодой (443/80/${SSH_PORT}/${NODE_API_PORT}/${NGINX_FALLBACK_PORT})"
@@ -555,7 +573,7 @@ phase1_input() {
         if [[ ! -f "$STATE_MARKER" ]] && port_listening "$XHTTP_PORT"; then
             die "На порту $XHTTP_PORT уже кто-то слушает (ss -lntp | grep :$XHTTP_PORT)"
         fi
-        ok "xhttp-порт: $XHTTP_PORT"
+        ok "TCP/Vision-порт: $XHTTP_PORT"
     fi
 
     echo ""
@@ -566,7 +584,7 @@ phase1_input() {
     info "  SSH-порт:  $SSH_PORT"
     info "  IP панели: $PANEL_IP"
     info "  Транспорт: $TRANSPORT"
-    [[ "$TRANSPORT" == "both" ]] && info "  xhttp-порт: $XHTTP_PORT"
+    [[ "$TRANSPORT" == "both" ]] && info "  TCP/Vision-порт: $XHTTP_PORT"
     info "  SSH-ключ:  ${SSH_PUB_KEY:0:40}..."
     echo ""
     ask "Всё верно? (y/n)"
@@ -590,12 +608,27 @@ phase2_deps() {
     # Lock::Timeout — apt сам подождёт освобождения замка вместо мгновенной ошибки.
     # -q (а не -qq) оставляет видимый прогресс: долгий upgrade больше не выглядит
     # как зависание.
-    local APT=(apt-get -o DPkg::Lock::Timeout=300 -q)
+    [[ "$APT_LOCK_TIMEOUT" =~ ^[0-9]+$ ]] || die "APT_LOCK_TIMEOUT должен быть целым числом секунд"
+    # Не допускаем запуска очередного фонового apt во время установки.
+    # Уже работающий apt/dpkg НЕ убиваем и файлы блокировок НЕ удаляем.
+    # Активные до установки таймеры возвращаются при завершении или ошибке.
+    local timer
+    for timer in apt-daily.timer apt-daily-upgrade.timer; do
+        if systemctl is-active --quiet "$timer"; then
+            APT_TIMERS_PAUSED+=("$timer")
+            systemctl stop "$timer" || die "Не удалось временно остановить $timer"
+        fi
+    done
+    if command -v fuser >/dev/null 2>&1 && fuser /var/lib/dpkg/lock-frontend /var/lib/dpkg/lock >/dev/null 2>&1; then
+        warn "APT занят фоновым обновлением. Жду штатного освобождения блокировки до ${APT_LOCK_TIMEOUT} сек."
+        fuser -v /var/lib/dpkg/lock-frontend /var/lib/dpkg/lock 2>&1 || true
+    fi
+    local APT=(apt-get -o "DPkg::Lock::Timeout=$APT_LOCK_TIMEOUT" -q)
     "${APT[@]}" update
     # Полный upgrade — только на первичной установке. На живой ноде при
     # ре-запуске он мог утянуть ядро/докер и оборвать VPN посреди прогона.
     if [[ ! -f "$STATE_MARKER" ]]; then
-        "${APT[@]}" upgrade -y
+        "${APT[@]}" upgrade -y || die "APT upgrade не завершился. Проверь процессы apt/dpkg и журнал unattended-upgrades; не удаляй lock-файлы."
     else
         info "Повторный запуск — пропускаю apt upgrade (защита живой ноды)"
     fi
@@ -645,12 +678,24 @@ phase2_deps() {
 
     # Проверяльщик кладём сразу: в конце установки он предлагается одним
     # вопросом, и отправлять человека за ним в интернет в этот момент — лишнее.
-    if wget -q -O "${OPT_DIR}/check-node.sh" "${REPO_RAW}/check-node.sh" 2>/dev/null; then
-        chmod 700 "${OPT_DIR}/check-node.sh"
-        ok "check-node.sh скачан: ${OPT_DIR}/check-node.sh"
-    else
-        warn "check-node.sh не скачался — возьмёшь позже вручную"
+    mkdir -p "$OPT_DIR"
+    local check_tmp
+    check_tmp=$(mktemp "${OPT_DIR}/.check-node.XXXXXX")
+    if [[ -s "${SCRIPT_DIR}/check-node.sh" ]]; then
+        cp -- "${SCRIPT_DIR}/check-node.sh" "$check_tmp"
+    elif ! wget -q --timeout=20 --tries=3 -O "$check_tmp" "${REPO_RAW}/check-node.sh"; then
+        warn "Не удалось скачать check-node.sh из репозитория Kosmo"
+        rm -f "$check_tmp"
     fi
+    if [[ -s "$check_tmp" ]] && bash -n "$check_tmp"; then
+        chmod 700 "$check_tmp"
+        mv -f "$check_tmp" "${OPT_DIR}/check-node.sh"
+        ok "check-node.sh установлен: ${OPT_DIR}/check-node.sh"
+    else
+        rm -f "$check_tmp"
+        warn "check-node.sh недоступен или не прошёл проверку синтаксиса; существующий файл сохранён"
+    fi
+    restore_apt_timers
 }
 
 configure_docker_logging() {
@@ -871,8 +916,9 @@ phase5_sysctl() {
     # nf_conntrack_max жил только в `sysctl -w` и терялся при ребуте (L-1).
     # Модуль грузится через modules-load.d, иначе на свежем ядре ключа
     # net.netfilter.* ещё нет в момент применения sysctl.
-    echo "nf_conntrack" > /etc/modules-load.d/remnanode.conf
+    printf '%s\n' nf_conntrack tcp_bbr > /etc/modules-load.d/remnanode.conf
     modprobe nf_conntrack 2>/dev/null || true
+    modprobe tcp_bbr 2>/dev/null || true
     cat > /etc/sysctl.d/99-remnanode.conf << 'SYSEOF'
 net.core.default_qdisc = fq
 net.ipv4.tcp_congestion_control = bbr
@@ -896,8 +942,16 @@ net.netfilter.nf_conntrack_max = 131072
 fs.file-max = 1048576
 fs.nr_open = 1048576
 SYSEOF
-    sysctl -p /etc/sysctl.d/99-remnanode.conf >/dev/null 2>&1 || true
-    ok "BBR, TCP buffers, SYN flood protection, conntrack (переживает ребут)"
+    if sysctl -p /etc/sysctl.d/99-remnanode.conf; then
+        ok "Настройки ядра применены"
+    else
+        warn "Некоторые sysctl не применились; см. вывод выше"
+    fi
+    if [[ "$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null)" == "bbr" ]]; then
+        ok "BBR активен"
+    else
+        warn "BBR не активирован; текущий алгоритм: $(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || true)"
+    fi
 
     # Свежая Ubuntu = UTC. Крон и логи читались как «по Москве», хотя были в UTC
     # (BLK-3): «ночные» задачи приходились на утро по МСК.
@@ -1607,8 +1661,12 @@ host_block() {
     # Код страны: для имён «хостер-страна» (toolvps-nl, satx-de-1) берём
     # двухбуквенный кусок после дефиса, для старых «DE_natty_narwhal» — префикс.
     local cc
-    cc=$(echo "${NODE_NAME}" | grep -oE -- '-[A-Za-z]{2}(-[0-9]+)?$' | grep -oE '[A-Za-z]{2}' | head -1)
-    [[ -z "$cc" ]] && cc=$(echo "${NODE_NAME}" | grep -oE '^[A-Za-z]{2}')
+    cc=""
+    if [[ "$NODE_NAME" =~ -([A-Za-z]{2})(-[0-9]+)?$ ]]; then
+        cc="${BASH_REMATCH[1]}"
+    elif [[ "$NODE_NAME" =~ ^([A-Za-z]{2}) ]]; then
+        cc="${BASH_REMATCH[1]}"
+    fi
     cc=$(echo "$cc" | tr '[:lower:]' '[:upper:]')
     # На флоте значок привязан к транспорту, а не к порту: TCP Reality всегда
     # «лучше с мобильного 🌐» (тег CC_MOB), XHTTP всегда «лучше с Wi-Fi и ПК 🛜»
@@ -2206,8 +2264,8 @@ phase14_ufw() {
     fi
 
     if [[ "$TRANSPORT" == "both" ]]; then
-        ufw allow "${XHTTP_PORT}/tcp" comment "Xray Reality XHTTP"
-        ok "UFW: +${XHTTP_PORT}(xhttp)"
+        ufw allow "${XHTTP_PORT}/tcp" comment "Xray Reality TCP Vision"
+        ok "UFW: +${XHTTP_PORT}(TCP/Vision)"
     fi
     ufw --force enable
     ok "UFW: ${SSH_PORT}(SSH) 443(Xray) 80(HTTP) ${NODE_API_PORT}(API, ограничен)"
