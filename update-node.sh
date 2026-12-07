@@ -16,9 +16,7 @@
 # образ ноды и docker-compose.yml. Пересоздания контейнера не делает.
 # Продление сертификатов чинит (хуки, webroot, ACME-путь, renewal-hook),
 # но ничего не перевыпускает: срок проверит certbot.timer в своё время.
-# SSH: ssh.socket маскирует всегда (порт не меняется, служба уже enabled),
-# а дроп-ин 00-hardening.conf (root=no, только admin) пишет лишь при
-# SSH_HARDEN=1 — это единственная правка, которой можно запереть себя.
+# SSH: настройки, пользователи, ключи и службы не изменяются.
 #
 # ЧЕГО ОН НЕ УМЕЕТ. BLK-1 (приватные сети → BLOCK) и H-2 (sniffing.routeOnly)
 # живут в Config Profile в ПАНЕЛИ, а не на ноде. Их правит человек, скрипт лишь
@@ -129,13 +127,7 @@ if [[ -z "$INBOUND_PORTS" ]]; then
 fi
 info "Домен: ${DOMAIN:-?} | контейнер: ${NODE_CONTAINER} | inbound: ${INBOUND_PORTS}"
 
-SSH_PORT=$(awk '/^[[:space:]]*Port[[:space:]]+[0-9]+/{print $2; exit}' \
-    /etc/ssh/sshd_config.d/00-hardening.conf 2>/dev/null || true)
-if [[ -z "$SSH_PORT" ]]; then
-    # `| awk … exit` закрывает пайп раньше времени: источник получает SIGPIPE,
-    # и под `set -o pipefail` это роняет скрипт с кодом 141. Читаем без пайпа.
-    SSH_PORT=$(awk '/^port /{print $2; exit}' <(sshd -T 2>/dev/null) || true)
-fi
+SSH_PORT=$(awk '/^port /{print $2; exit}' <(sshd -T 2>/dev/null) || true)
 
 # --- IP панели ---------------------------------------------------------------
 if [[ -z "$PANEL_IP" ]]; then
@@ -524,65 +516,8 @@ else
 fi
 
 # =============================================================================
-title "5c / SSH: сокет и хардинг"
-# Сокет-активация игнорирует Port и оживает после apt upgrade openssh-server;
-# deploy маскирует её с v3.7, но ноды старше остались с disabled.
-if systemctl is-enabled --quiet ssh.service 2>/dev/null && systemctl is-active --quiet ssh.service; then
-    if [[ "$(systemctl is-enabled ssh.socket 2>&1)" == masked ]]; then
-        skip "ssh.socket замаскирован"
-    else
-        run systemctl disable --now ssh.socket || true
-        run systemctl mask ssh.socket
-        ok "ssh.socket замаскирован (порт обслуживает ssh.service)"
-        note "ssh.socket masked"
-    fi
-else
-    warn "ssh.service не enabled/active — сокет не трогаю, проверь руками"
-fi
-HARD=/etc/ssh/sshd_config.d/00-hardening.conf
-if [[ "${SSH_HARDEN:-0}" == 1 ]]; then
-    SSH_EFF_PORT=$(sshd -T 2>/dev/null | awk '/^port /{p=$2} END{print p}')
-    if [[ -z "$SSH_EFF_PORT" ]]; then
-        warn "sshd -T не отработал — хардинг пропускаю"
-    elif [[ ! -f "$HARD" ]]; then
-        if (( ! DRY_RUN )); then
-            cat > "$HARD" << EOF
-Port ${SSH_EFF_PORT}
-PermitRootLogin no
-PasswordAuthentication no
-PubkeyAuthentication yes
-AuthorizedKeysFile .ssh/authorized_keys
-MaxAuthTries 3
-ClientAliveInterval 300
-ClientAliveCountMax 2
-X11Forwarding no
-AllowUsers admin
-EOF
-            if sshd -t 2>/dev/null; then
-                systemctl reload ssh
-            else
-                rm -f "$HARD"; warn "sshd -t не прошёл — дроп-ин убран, ничего не изменилось"
-            fi
-        fi
-        ok "sshd: 00-hardening.conf (порт ${SSH_EFF_PORT}, root=no, только admin)"
-        note "SSH-хардинг единым дроп-ином"
-        warn "ПРОВЕРЬ вход из другого терминала, не закрывая этот"
-    elif grep -qE '^PermitRootLogin (yes|prohibit-password|without-password)' "$HARD"; then
-        run cp -a "$HARD" "/root/00-hardening.conf.bak.$(date +%s)"
-        run sed -i -E 's/^PermitRootLogin .*/PermitRootLogin no/' "$HARD"
-        if (( ! DRY_RUN )) && sshd -t 2>/dev/null; then systemctl reload ssh; fi
-        ok "sshd: PermitRootLogin → no"
-        note "root по SSH запрещён"
-    else
-        skip "sshd: хардинг на месте"
-    fi
-else
-    if [[ -f "$HARD" ]]; then
-        skip "sshd: 00-hardening.conf есть (правка root только с SSH_HARDEN=1)"
-    else
-        warn "нет 00-hardening.conf — накатить: SSH_HARDEN=1 bash update-node.sh (запрёт всех, кроме admin)"
-    fi
-fi
+title "5c / SSH"
+skip "Настройки SSH, пользователи и socket/service не изменяются."
 
 # =============================================================================
 title "6 / Локальная копия профиля: sniffing.routeOnly (H-2)"
