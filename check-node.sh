@@ -361,45 +361,15 @@ else
     pass "crontab без наследия x-ui"
 fi
 
-# --- 7. SSH ------------------------------------------------------------------
-title "7 / SSH"
-EFF=$(sshd -T 2>/dev/null)
-if [[ -n "$EFF" ]]; then
-    EFFPORT=$(awk '/^port /{print $2; exit}' <<< "$EFF")
-    pass "sshd слушает порт ${EFFPORT}"
-    if [[ "$EFFPORT" == "2810" ]]; then
-        warn "порт 2810 — константа прошлых версий, одинакова на всём флоте (маркер)"
-    fi
-    if grep -qi '^passwordauthentication no$' <<< "$EFF"; then
-        pass "парольная аутентификация выключена"
-    else
-        fail "парольная аутентификация ВКЛЮЧЕНА"
-    fi
-    if grep -qi '^permitrootlogin no$' <<< "$EFF"; then
-        pass "вход root запрещён"
-    else
-        warn "вход root разрешён"
-    fi
+# --- 7. SSH (read-only) ------------------------------------------------------
+title "7 / SSH (информация, политика владельца)"
+if EFF=$(sshd -T 2>/dev/null); then
+    info "$(grep -E '^(port|passwordauthentication|permitrootlogin|allowusers|authenticationmethods) ' <<< "$EFF" | tr '\n' ';')"
 else
     warn "sshd -T не отработал"
 fi
-# is-enabled возвращает ненулевой код и для disabled, и для masked — раньше
-# «disabled» проходил как «замаскирован», а после apt upgrade сокет оживал.
-if [[ "$(systemctl is-enabled ssh.socket 2>&1)" == masked ]]; then
-    pass "ssh.socket замаскирован"
-else
-    warn "ssh.socket $(systemctl is-enabled ssh.socket 2>&1), не masked — apt upgrade может вернуть :22"
-fi
-if [[ -f /etc/ssh/sshd_config.d/00-hardening.conf ]]; then
-    pass "дроп-ин 00-hardening.conf на месте"
-else
-    warn "нет 00-hardening.conf — настройки sshd размазаны по основному конфигу"
-fi
-EXTRA_USERS=$(awk -F: '$3>=1000 && $1!="admin" && $1!="nobody" && $7 ~ /sh$/ {print $1}' /etc/passwd | tr '\n' ' ')
-[[ -n "$EXTRA_USERS" ]] && warn "кроме admin есть пользователи с шеллом: ${EXTRA_USERS}"
-KEYS_N=$(cat /home/admin/.ssh/authorized_keys /root/.ssh/authorized_keys 2>/dev/null | grep -c '^ssh-')
-KEYS_C=$(cat /home/admin/.ssh/authorized_keys /root/.ssh/authorized_keys 2>/dev/null | awk '/^ssh-/{print $3}' | sort -u | tr '\n' ' ')
-info "ключей в authorized_keys: ${KEYS_N} (${KEYS_C:-без подписи})"
+info "SSH service: $(systemctl is-active ssh.service 2>/dev/null || true); socket: $(systemctl is-active ssh.socket 2>/dev/null || true)"
+info "Настройки SSH не изменяются; пароль и порт 22 не считаются ошибкой ноды."
 
 # --- 8. Прочее ---------------------------------------------------------------
 title "8 / Прочее"
