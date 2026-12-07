@@ -124,7 +124,7 @@
 set -Eeuo pipefail
 
 # --- Константы (единый источник истины) --------------------------------------
-readonly SCRIPT_VERSION="3.13.1-kosmo"
+readonly SCRIPT_VERSION="3.13.2-kosmo"
 readonly LOG_FILE="/var/log/deploy-remnanode.log"
 readonly NODE_API_PORT=2222
 readonly NGINX_FALLBACK_PORT=8443
@@ -137,13 +137,9 @@ APT_TIMERS_PAUSED=()
 readonly STATE_MARKER="${OPT_DIR}/.deployed"   # флаг «уже разворачивали»
 readonly NODE_INFO="${OPT_DIR}/node-info.txt"  # шпаргалка по ноде для оператора
 
-# SSH-порт выбирается случайно НА НОДУ. Константа на всём флоте (была 2810) —
-# сильный признак кластеризации: одна опознанная нода выдавала остальные
-# поиском по редкому порту в Censys/Shodan. На ре-запуске порт читается из
-# уже написанного дроп-ина sshd, чтобы доступ не потерялся.
-readonly SSH_PORT_MIN=20000
-readonly SSH_PORT_MAX=60000
+# SSH управляется владельцем сервера; установщик только читает порты.
 SSH_PORT=""
+SSH_PORTS=""
 
 # Таймзона ноды. Свежая Ubuntu = UTC, из-за чего «ночной» крон приходился на
 # утро по МСК. Задаётся явно, чтобы расписание и логи читались однозначно.
@@ -292,10 +288,9 @@ valid_ipv4() {
 }
 
 port_reserved() {
-    # 0, если порт уже занят самой нодой. SSH_PORT участвует, только когда
-    # уже выбран (порядок: сначала SSH, потом xhttp).
+    # Не занимать существующие порты SSH.
     local p="$1" r
-    for r in 443 80 "$NODE_API_PORT" "$NGINX_FALLBACK_PORT" "${SSH_PORT:-}"; do
+    for r in 443 80 "$NODE_API_PORT" "$NGINX_FALLBACK_PORT" ${SSH_PORTS:-}; do
         [[ -n "$r" && "$p" == "$r" ]] && return 0
     done
     return 1
@@ -306,41 +301,6 @@ port_listening() {
     ss -lntH 2>/dev/null | awk '{print $4}' | grep -qE "[:.]${1}\$"
 }
 
-port_owned_by_sshd() {
-    # 0, если порт слушает именно sshd. Нужно, чтобы оператор мог осознанно
-    # оставить текущий порт SSH: занятость им самим — не повод отказывать.
-    ss -lntpH 2>/dev/null | awk -v p="[:.]${1}\$" '$4 ~ p' | grep -q 'sshd'
-}
-
-rand_int() {
-    # Равномерное целое в [$1;$2]. RANDOM даёт максимум 32767 — для диапазона
-    # SSH-портов этого не хватает, потому берём 4 байта из urandom.
-    local lo="$1" hi="$2" span r
-    span=$(( hi - lo + 1 ))
-    r=$(od -An -N4 -tu4 < /dev/urandom | tr -d ' ')
-    echo $(( lo + r % span ))
-}
-
-pick_ssh_port() {
-    # Уже настроенная нода: берём порт из своего дроп-ина, иначе ре-запуск
-    # сменил бы порт и запер оператора снаружи.
-    local existing p tries=0
-    existing=$(awk '/^[[:space:]]*Port[[:space:]]+[0-9]+/{print $2; exit}' \
-        /etc/ssh/sshd_config.d/00-hardening.conf 2>/dev/null || true)
-    if [[ "$existing" =~ ^[0-9]+$ ]]; then
-        echo "$existing"
-        return 0
-    fi
-    while (( tries++ < 100 )); do
-        p=$(rand_int "$SSH_PORT_MIN" "$SSH_PORT_MAX")
-        port_reserved "$p" && continue
-        port_listening "$p" && continue
-        echo "$p"
-        return 0
-    done
-    # Практически недостижимо, но пусть будет детерминированный исход.
-    echo 2810
-}
 
 # Сгенерировать x25519 через заданный образ. Пробуем оба стиля вызова:
 # `xray x25519` (образ без энтрипоинта xray) и `x25519` (энтрипоинт = xray).
@@ -428,33 +388,6 @@ phase1_input() {
     fi
 
     echo ""
-    info "SSH-ключ для пользователя admin (ed25519, rsa, ecdsa)."
-    info "Нужен ПУБЛИЧНЫЙ ключ (файл .pub). Как его получить:"
-    info "  macOS / Linux:"
-    info "    создать (если нет):  ssh-keygen -t ed25519 -C \"admin@node\""
-    info "    показать .pub:        cat ~/.ssh/id_ed25519.pub"
-    info "  Windows (PowerShell):"
-    info "    создать (если нет):  ssh-keygen -t ed25519 -C \"admin@node\""
-    info "    показать .pub:        Get-Content \$env:USERPROFILE\\.ssh\\id_ed25519.pub"
-    info "  Windows (cmd.exe):"
-    info "    показать .pub:        type %USERPROFILE%\\.ssh\\id_ed25519.pub"
-    echo ""
-    ask "Вставь публичный SSH-ключ"
-    read -r SSH_PUB_KEY </dev/tty
-    if [[ -z "$SSH_PUB_KEY" ]]; then die "SSH-ключ не может быть пустым"; fi
-    case "$SSH_PUB_KEY" in
-        ssh-*|ecdsa-*|sk-*) : ;;
-        *) die "Неверный формат SSH-ключа" ;;
-    esac
-    # Проверка префикса не ловит битый base64 — а такой ключ становится
-    # причиной локаута уже после рестарта sshd (L-9).
-    if command -v ssh-keygen >/dev/null 2>&1; then
-        ssh-keygen -l -f /dev/stdin <<< "$SSH_PUB_KEY" >/dev/null 2>&1 \
-            || die "SSH-ключ не парсится (обрезан при копировании?). Вставь строку целиком."
-    fi
-    ok "SSH-ключ принят и проверен"
-
-    echo ""
     ask "Имя ноды (для тегов, например DE_natty_narwhal)"
     read -r NODE_NAME </dev/tty
     if [[ -z "$NODE_NAME" ]]; then
@@ -472,49 +405,11 @@ phase1_input() {
     warn "inbound (${NODE_NAME}_tcp / ${NODE_NAME}_xhttp), а Remnawave требует"
     warn "уникальности тегов по всем Config Profile."
 
-    # --- SSH-порт ------------------------------------------------------------
-    SSH_PORT=$(pick_ssh_port)
-    if [[ -f /etc/ssh/sshd_config.d/00-hardening.conf ]]; then
-        ok "SSH-порт: ${SSH_PORT} (взят из текущей конфигурации ноды)"
-    else
-        echo ""
-        info "SSH-порт предлагается случайный: одинаковый нестандартный порт на"
-        info "всём флоте — редкое сочетание, по которому ноды собираются одним"
-        info "поиском в Censys. Отдельно взятой ноде случайность стойкости не даёт."
-        warn "ВАЖНО: у части хостеров есть внешний файрвол (security group), где"
-        warn "высокие порты закрыты. Если не уверена, что ${SSH_PORT} пропускают"
-        warn "снаружи — задай свой порт, который точно открыт."
-        local _suggested="$SSH_PORT"
-        ask "SSH-порт [${_suggested}]"
-        read -r _sshport </dev/tty
-        if [[ -n "$_sshport" && "$_sshport" != "$_suggested" ]]; then
-            # port_reserved сверяется в том числе с SSH_PORT, а он уже равен
-            # предложенному значению — без обнуления собственный порт выглядел
-            # бы «занятым сам собой».
-            SSH_PORT=""
-            if ! [[ "$_sshport" =~ ^[0-9]+$ ]] || (( _sshport < 1 || _sshport > 65535 )); then
-                die "Некорректный SSH-порт (диапазон 1-65535)"
-            fi
-            if port_reserved "$_sshport"; then
-                die "Порт $_sshport занят нодой (443/80/${NODE_API_PORT}/${NGINX_FALLBACK_PORT})"
-            fi
-            # Порт, на котором уже сидит sshd, — законный выбор: у части хостеров
-            # security group пропускает только 22/80/443, и тогда оставить 22
-            # единственный способ не потерять доступ. Чужой процесс — отказ.
-            if port_listening "$_sshport" && ! port_owned_by_sshd "$_sshport"; then
-                die "На порту $_sshport уже кто-то слушает (ss -lntp | grep :$_sshport)"
-            fi
-            SSH_PORT="$_sshport"
-            if [[ "$SSH_PORT" == "22" ]]; then
-                warn "Порт 22 — дефолтный: брутфорс-боты найдут его сразу. Полагайся"
-                warn "на fail2ban и вход только по ключу (то и другое скрипт настроит)."
-            fi
-        else
-            SSH_PORT="$_suggested"
-        fi
-        ok "SSH-порт: ${SSH_PORT}"
-        warn "ЗАПИШИ ЭТОТ ПОРТ. Он же продублирован в ${NODE_INFO} и в итоговой сводке."
-    fi
+    # Только чтение текущих портов, включая фактический порт SSH-сессии.
+    SSH_PORTS=$( { sshd -T 2>/dev/null | awk '/^port /{print $2}' || true; ss -lntpH | awk '/sshd/{n=split($4,a,":"); print a[n]}' ; if [[ -n "${SSH_CONNECTION:-}" ]]; then echo "${SSH_CONNECTION##* }"; fi; } | awk '/^[0-9]+$/ && $1>0 && $1<=65535' | sort -nu | xargs)
+    [[ -n "$SSH_PORTS" ]] || die "Не удалось определить SSH-порт; установка остановлена до изменения UFW."
+    SSH_PORT=${SSH_PORTS%% *}
+    info "Существующие SSH-порты: $SSH_PORTS (не меняются)"
 
     # --- IP панели для UFW (H-1) ---------------------------------------------
     echo ""
@@ -585,7 +480,6 @@ phase1_input() {
     info "  IP панели: $PANEL_IP"
     info "  Транспорт: $TRANSPORT"
     [[ "$TRANSPORT" == "both" ]] && info "  TCP/Vision-порт: $XHTTP_PORT"
-    info "  SSH-ключ:  ${SSH_PUB_KEY:0:40}..."
     echo ""
     ask "Всё верно? (y/n)"
     read -r CONFIRM </dev/tty
@@ -635,7 +529,7 @@ phase2_deps() {
     # python3-systemd нужен fail2ban backend=systemd (иначе jail молча не работает).
     "${APT[@]}" install -y \
         curl wget git jq openssl cron dnsutils psmisc \
-        nginx-full certbot fail2ban python3-systemd \
+        nginx-full certbot fail2ban python3-systemd ufw \
         unattended-upgrades apt-listchanges \
         ca-certificates gnupg lsb-release \
         || die "Не удалось установить пакеты (см. вывод выше)"
@@ -733,172 +627,18 @@ configure_docker_logging() {
     ok "Docker: log rotation 10MB × 3 (демон перезапущен — конфиг изменился)"
 }
 
-phase3_ssh() {
-    title "Фаза 3 / SSH hardening"
-    if id "admin" &>/dev/null; then
-        ok "Пользователь admin уже существует"
-        # Нода, где admin был создан раньше Docker: без этого `docker ps`
-        # из-под admin не работает (L-8).
-        usermod -aG sudo admin 2>/dev/null || true
-        if getent group docker >/dev/null 2>&1; then
-            usermod -aG docker admin 2>/dev/null || true
-        fi
-    else
-        groupadd -f admin
-        useradd -m -s /bin/bash -g admin -G sudo,docker admin 2>/dev/null \
-            || useradd -m -s /bin/bash -G sudo,docker admin 2>/dev/null
-        ok "Пользователь admin создан"
-    fi
-    mkdir -p /home/admin/.ssh
-    # Дописываем, а не перезаписываем: скрипт идемпотентен и предполагает
-    # повторные запуски, а `>` молча сносил второй ключ — ноутбука, коллеги,
-    # CI. Оператор, запустивший скрипт с другой машины, терял старый доступ (H-5).
-    touch /home/admin/.ssh/authorized_keys
-    if grep -qxF "$SSH_PUB_KEY" /home/admin/.ssh/authorized_keys; then
-        ok "SSH-ключ уже в authorized_keys"
-    else
-        echo "$SSH_PUB_KEY" >> /home/admin/.ssh/authorized_keys
-        ok "SSH-ключ добавлен (существующие ключи сохранены)"
-    fi
-    chmod 700 /home/admin/.ssh
-    chmod 600 /home/admin/.ssh/authorized_keys
-    chown -R admin:"$(id -gn admin)" /home/admin/.ssh
-
-    # visudo -cf перед установкой: содержимое статичное, но битый файл в
-    # sudoers.d ломает sudo целиком (L-6).
-    local sudo_tmp
-    sudo_tmp=$(mktemp)
-    echo "admin ALL=(ALL) NOPASSWD:ALL" > "$sudo_tmp"
-    if visudo -cf "$sudo_tmp" >/dev/null 2>&1; then
-        install -m 0440 "$sudo_tmp" /etc/sudoers.d/admin
-        ok "sudo без пароля"
-    else
-        rm -f "$sudo_tmp"
-        die "Сгенерированный /etc/sudoers.d/admin не прошёл visudo -cf"
-    fi
-    rm -f "$sudo_tmp"
-
-    cp /etc/ssh/sshd_config "/etc/ssh/sshd_config.bak.$(date +%s)"
-    mkdir -p /etc/ssh/sshd_config.d /run/sshd
-    # sshd берёт ПЕРВОЕ значение каждого ключа. Старое имя hardening.conf
-    # сортировалось ПОСЛЕ 50-cloud-init.conf, чей PasswordAuthentication yes
-    # побеждал → пароли оставались включены. 00- грузится первым по всем ключам.
-    rm -f /etc/ssh/sshd_config.d/hardening.conf
-    cat > /etc/ssh/sshd_config.d/00-hardening.conf << SSHEOF
-Port ${SSH_PORT}
-PermitRootLogin no
-PasswordAuthentication no
-PubkeyAuthentication yes
-AuthorizedKeysFile .ssh/authorized_keys
-MaxAuthTries 3
-ClientAliveInterval 300
-ClientAliveCountMax 2
-X11Forwarding no
-AllowUsers admin
-SSHEOF
-    # Подстраховка: явно гасим пароль и в дроп-ине cloud-init, если он есть.
-    if [[ -f /etc/ssh/sshd_config.d/50-cloud-init.conf ]]; then
-        sed -i 's/^[#[:space:]]*PasswordAuthentication.*/PasswordAuthentication no/' \
-            /etc/ssh/sshd_config.d/50-cloud-init.conf
-    fi
-
-    # Валидируем ДО рестарта — иначе опечатка в конфиге запрёт доступ.
-    if ! sshd -t; then
-        die "sshd -t не прошёл — не рестартую SSH, доступ сохранён"
-    fi
-
-    # UFW настраивается в фазе 14, но порт SSH меняется ЗДЕСЬ. Если файрвол уже
-    # активен (ре-запуск, образ хостера с включённым ufw), новый порт окажется
-    # закрыт ровно в тот момент, когда мы просим проверить доступ, — и проверка
-    # провалится не из-за ключа, а из-за файрвола. Открываем заранее.
-    # Правило идемпотентно: ufw не дублирует одинаковые записи.
-    if command -v ufw >/dev/null 2>&1; then
-        ufw allow "${SSH_PORT}/tcp" comment "SSH" >/dev/null 2>&1 || true
-        if ufw status 2>/dev/null | grep -q "Status: active"; then
-            ok "UFW активен — порт ${SSH_PORT} открыт заранее, до рестарта sshd"
-        else
-            info "Порт ${SSH_PORT} внесён в UFW заранее (файрвол включится в фазе 14)"
-        fi
-    fi
-
-    # Ключевое от «SSH постоянно падает»: socket-активация игнорирует Port и
-    # оживает после apt upgrade openssh-server. mask держит её выключенной
-    # навсегда; выбранный порт обслуживает именно ssh.service.
-    systemctl disable --now ssh.socket 2>/dev/null || true
-    systemctl mask ssh.socket 2>/dev/null || true
-    systemctl unmask ssh 2>/dev/null || true
-    systemctl enable --now ssh 2>/dev/null || systemctl enable --now sshd
-    systemctl restart ssh 2>/dev/null || systemctl restart sshd
-
-    # sshd -t проверяет только синтаксис. Какое значение реально победило в
-    # склейке дроп-инов, показывает лишь -T (L-7).
-    local eff
-    eff=$(sshd -T 2>/dev/null | grep -iE '^(port|passwordauthentication|permitrootlogin) ' || true)
-    if [[ -n "$eff" ]]; then
-        info "Эффективный конфиг sshd:"
-        while IFS= read -r line; do info "    $line"; done <<< "$eff"
-    fi
-    if ! grep -qi "^port ${SSH_PORT}\$" <<< "$eff"; then
-        warn "sshd -T не подтверждает порт ${SSH_PORT} — проверь дроп-ины в /etc/ssh/sshd_config.d"
-    fi
-    if ! grep -qi '^passwordauthentication no$' <<< "$eff"; then
-        warn "sshd -T показывает включённую парольную аутентификацию!"
-    fi
-
-    if ss -lntp 2>/dev/null | grep -qE ":${SSH_PORT}[[:space:]]"; then
-        ok "SSH: слушает :${SSH_PORT}, key-only, root запрещён, socket masked"
-    else
-        warn "SSH не слушает :${SSH_PORT} — проверь из VNC до выхода!"
-    fi
-
-    # Пауза (H-6). Раньше скрипт печатал предупреждение и шёл дальше: опечатка
-    # в ключе или закрытый порт обнаруживались через 15 минут, когда сессия уже
-    # закрыта, и оставался только VNC. Текущая сессия ещё жива — проверяем сейчас.
-    echo ""
-    warn "ПРОВЕРЬ СЕЙЧАС из ДРУГОГО терминала, не закрывая этот:"
-    warn "    ssh -p ${SSH_PORT} admin@${SERVER_IP}"
-    warn "Текущая сессия остаётся живой, пока ты не ответишь."
-    info "Если не пускает — частые причины по убыванию:"
-    info "  • внешний файрвол хостера (security group) закрывает порт ${SSH_PORT};"
-    info "  • ключ вставлен не полностью или это приватный ключ вместо .pub;"
-    info "  • подключаешься под root, а разрешён только admin."
-    ask "Доступ подтверждён? (y/n)"
-    read -r _sshok </dev/tty
-    if [[ "$_sshok" != "y" ]]; then
-        # Сессия ещё жива, но sshd уже переехал на новый порт. Предлагаем вернуть
-        # прежний конфиг: иначе после закрытия терминала остаётся только консоль
-        # хостера, а это ровно тот сценарий, ради которого пауза и добавлена.
-        echo ""
-        ask "Вернуть прежнюю конфигурацию SSH? (y/n) [y]"
-        read -r _revert </dev/tty
-        if [[ -z "$_revert" || "$_revert" == "y" ]]; then
-            rm -f /etc/ssh/sshd_config.d/00-hardening.conf
-            systemctl unmask ssh.socket 2>/dev/null || true
-            if sshd -t 2>/dev/null; then
-                systemctl restart ssh 2>/dev/null || systemctl restart sshd 2>/dev/null || true
-                ok "Хардинг SSH откачен, sshd вернулся к прежним настройкам"
-                info "Порт ${SSH_PORT} остался открытым в UFW — вреда нет, уберёшь позже"
-            else
-                warn "sshd -t не прошёл после отката — НЕ закрывай эту сессию!"
-                warn "Бэкапы конфига: /etc/ssh/sshd_config.bak.* (бери самый свежий)"
-            fi
-        else
-            warn "Откат не делаю. НЕ закрывай эту сессию, пока не починишь доступ."
-            warn "Дроп-ин с портом: /etc/ssh/sshd_config.d/00-hardening.conf"
-        fi
-        die "Прервано до потери доступа. Разберись с SSH и запусти скрипт заново."
-    fi
-    ok "SSH-доступ подтверждён"
-}
-
 phase4_fail2ban() {
     title "Фаза 4 / fail2ban"
     # backend=systemd — на Ubuntu 24.04 журнал journald, auth.log может
     # отсутствовать. Порт берётся из выбранного в phase1.
+    if [[ -f /etc/fail2ban/jail.local ]]; then
+        info "Существующая конфигурация fail2ban сохранена"
+        return 0
+    fi
     cat > /etc/fail2ban/jail.local << F2BEOF
 [sshd]
 enabled  = true
-port     = ${SSH_PORT}
+port     = ${SSH_PORTS// /,}
 filter   = sshd
 backend  = systemd
 maxretry = 3
@@ -2235,17 +1975,13 @@ WDEOF
 
 phase14_ufw() {
     title "Фаза 14 / UFW"
-    # Безусловный reset на ре-запуске закрывал 45876, добавленный предыдущим
-    # прогоном, и стирал любое ручное правило — мониторинг тихо умирал (M-4).
-    if [[ ! -f "$STATE_MARKER" ]]; then
-        warn "Первичная установка: ufw --force reset (бэкап правил в /etc/ufw)"
-        ufw --force reset >/dev/null 2>&1
-    else
-        info "Повторный запуск — правила не сбрасываю, добавляю нужные поверх"
-    fi
+    info "Существующие правила UFW сохраняются; reset не выполняется."
     ufw default deny incoming
     ufw default allow outgoing
-    ufw allow "${SSH_PORT}/tcp"            comment "SSH"
+    local ssh_port
+    for ssh_port in $SSH_PORTS; do
+        ufw allow "${ssh_port}/tcp" comment "Existing SSH"
+    done
     ufw allow 443/tcp                      comment "Xray Reality"
     ufw allow 80/tcp                       comment "HTTP redirect + certbot"
     # nginx-fallback (${NGINX_FALLBACK_PORT}) наружу НЕ открываем: Reality ходит
@@ -2310,7 +2046,7 @@ NODE_NAME=${NODE_NAME}
 DOMAIN=${DOMAIN}
 SERVER_IP=${SERVER_IP}
 SSH_PORT=${SSH_PORT}
-SSH_COMMAND=ssh -p ${SSH_PORT} admin@${SERVER_IP}
+SSH_PORTS=${SSH_PORTS}
 TRANSPORT=${TRANSPORT}
 XHTTP_PORT=$([[ "$TRANSPORT" == "both" ]] && echo "$XHTTP_PORT" || echo "-")
 NODE_API_PORT=${NODE_API_PORT}
@@ -2330,13 +2066,12 @@ NIEOF
     echo -e "${GREEN}║  Транспорт:   ${TRANSPORT}${NC}"
     [[ "$TRANSPORT" == "both" ]] && \
         echo -e "${GREEN}║  Порты:       xhttp:443 + tcp:${XHTTP_PORT}${NC}"
-    echo -e "${GREEN}║  SSH:         ssh -p ${SSH_PORT} admin@${SERVER_IP}${NC}"
+    echo -e "${GREEN}║  SSH:         существующие порты ${SSH_PORTS}${NC}"
     echo -e "${GREEN}╚══════════════════════════════════════════════════════════════╝${NC}"
     secret "Private Key: ${PRIVATE_KEY}"
     secret "Public Key:  ${PUBLIC_KEY}"
     echo ""
-    echo -e "${YELLOW}  ⚠ SSH-порт этой ноды — ${SSH_PORT}. Он случайный и НЕ совпадает${NC}"
-    echo -e "${YELLOW}    с другими нодами. Занеси его в свой реестр: ${NODE_INFO}${NC}"
+    info "SSH не изменён; используй прежние реквизиты доступа."
     echo ""
     info "Шаги панели: ${OPT_DIR}/panel-setup.txt (если понадобится вернуться)"
     info "Ключи:    ${OPT_DIR}/keys.txt"
@@ -2350,7 +2085,6 @@ main() {
     phase0_checks
     phase1_input
     phase2_deps
-    phase3_ssh
     phase4_fail2ban
     phase5_sysctl
     phase6_ssl
